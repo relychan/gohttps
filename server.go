@@ -103,10 +103,12 @@ func ListenAndServe(ctx context.Context, router *chi.Mux, config *ServerConfig) 
 		return err
 	}
 
+	shutdownTimeout := config.GetShutdownTimeout()
+
 	if promServer != nil {
 		defer func() { //nolint:contextcheck
-			err := promServer.Shutdown(context.Background())
-			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			err := shutdownServer(promServer, shutdownTimeout)
+			if err != nil {
 				slog.Warn("failed to shutdown prometheus server: " + err.Error())
 			}
 		}()
@@ -127,8 +129,10 @@ func ListenAndServe(ctx context.Context, router *chi.Mux, config *ServerConfig) 
 
 	server := http.Server{
 		Addr: ":" + strconv.Itoa(config.GetPort()),
+		// Request contexts keep ctx's values but not its cancellation: ctx is canceled
+		// when shutdown starts, and in-flight requests must be allowed to finish.
 		BaseContext: func(_ net.Listener) context.Context {
-			return ctx
+			return context.WithoutCancel(ctx)
 		},
 		Handler:           router,
 		ReadTimeout:       time.Duration(config.ReadTimeout),
@@ -163,8 +167,32 @@ func ListenAndServe(ctx context.Context, router *chi.Mux, config *ServerConfig) 
 		// Wait for first CTRL+C.
 		slog.Info("received the quit signal, exiting...")
 		// When Shutdown is called, ListenAndServe immediately returns ErrServerClosed.
-		return server.Shutdown(context.Background()) //nolint:contextcheck
+		return shutdownServer(&server, shutdownTimeout) //nolint:contextcheck
 	}
+}
+
+// shutdownServer gracefully shuts down the server, waiting at most timeout for
+// in-flight requests to finish, then closes the remaining connections.
+// A timeout of zero or less means no limit.
+func shutdownServer(server *http.Server, timeout time.Duration) error {
+	ctx := context.Background()
+
+	if timeout > 0 {
+		var cancel context.CancelFunc
+
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	err := server.Shutdown(ctx)
+	if err == nil || errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+
+	return errors.Join(
+		fmt.Errorf("graceful shutdown did not complete: %w", err),
+		server.Close(),
+	)
 }
 
 // CreatePrometheusServer creates a Prometheus HTTP server from config.

@@ -105,7 +105,28 @@ func TestWriteResponseError(t *testing.T) {
 		if w.Code != http.StatusInternalServerError {
 			t.Errorf("expected status 500, got %d", w.Code)
 		}
+		if strings.Contains(w.Body.String(), "something went wrong") {
+			t.Errorf("expected the error message not to be exposed, got %s", w.Body.String())
+		}
 	})
+}
+
+func TestWriteResponseJSONEncodeError(t *testing.T) {
+	w := httptest.NewRecorder()
+
+	err := WriteResponseJSON(w, http.StatusOK, map[string]any{"fn": func() {}})
+	if err == nil {
+		t.Fatal("expected an encoding error")
+	}
+
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("expected status 500, got %d", w.Code)
+	}
+
+	var result map[string]any
+	if err := json.NewDecoder(w.Body).Decode(&result); err != nil {
+		t.Fatalf("expected a valid JSON fallback body: %v", err)
+	}
 }
 
 func TestDecodeRequestBody(t *testing.T) {

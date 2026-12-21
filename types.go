@@ -16,6 +16,7 @@ package gohttps
 
 import (
 	"errors"
+	"time"
 
 	"github.com/relychan/gohttps/middlewares"
 	"github.com/relychan/goutils"
@@ -27,7 +28,8 @@ const (
 )
 
 const (
-	kilobyte = 1024
+	kilobyte               = 1024
+	defaultShutdownTimeout = 30 * time.Second
 )
 
 var (
@@ -60,6 +62,10 @@ type ServerConfig struct {
 	// If zero, the value of ReadTimeout is used.
 	// If negative, or if zero and ReadTimeout is zero or negative, there is no timeout.
 	IdleTimeout goutils.Duration `env:"SERVER_IDLE_TIMEOUT" json:"idleTimeout,omitempty" yaml:"idleTimeout,omitempty"`
+	// The maximum amount of time to wait for in-flight requests to finish when the server shuts down.
+	// Connections still open after it are closed forcibly. Default is 30s.
+	// A negative value means waiting with no limit.
+	ShutdownTimeout goutils.Duration `env:"SERVER_SHUTDOWN_TIMEOUT" json:"shutdownTimeout,omitempty" yaml:"shutdownTimeout,omitempty"`
 	// The maximum number of bytes the server will read parsing the request header's keys and values, including the request line.
 	// It does not limit the size of the request body. If zero, DefaultMaxHeaderBytes is used.
 	MaxHeaderKilobytes int `env:"SERVER_MAX_HEADER_KILOBYTES" json:"maxHeaderKilobytes,omitempty" yaml:"maxHeaderKilobytes,omitempty"`
@@ -83,6 +89,19 @@ func (sc ServerConfig) GetPort() int {
 	}
 
 	return 8080
+}
+
+// GetShutdownTimeout returns the graceful shutdown timeout. Default is 30s.
+// Zero or less means no limit.
+func (sc ServerConfig) GetShutdownTimeout() time.Duration {
+	switch {
+	case sc.ShutdownTimeout > 0:
+		return time.Duration(sc.ShutdownTimeout)
+	case sc.ShutdownTimeout < 0:
+		return 0
+	default:
+		return defaultShutdownTimeout
+	}
 }
 
 // GetLogLevel returns the log level. Default is INFO.

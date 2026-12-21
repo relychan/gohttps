@@ -82,6 +82,10 @@ If zero, the value of ReadTimeout is used. If negative, or if zero and ReadTimeo
 		Description: "The maximum amount of time to wait for the next request when keep-alives are enabled.\nIf zero, the value of ReadTimeout is used.\nIf negative, or if zero and ReadTimeout is zero or negative, there is no timeout.",
 		Ref:         "#/$defs/Duration",
 	})
+	reflectSchema.Definitions["ServerConfig"].Properties.Set("shutdownTimeout", &jsonschema.Schema{
+		Description: "The maximum amount of time to wait for in-flight requests to finish when the server shuts down.\nConnections still open after it are closed forcibly. Default is 30s.\nA negative value means waiting with no limit.",
+		Ref:         "#/$defs/Duration",
+	})
 
 	buffer := new(bytes.Buffer)
 	enc := json.NewEncoder(buffer)

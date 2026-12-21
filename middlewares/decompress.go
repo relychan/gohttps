@@ -15,177 +15,101 @@
 package middlewares
 
 import (
-	"bytes"
-	"fmt"
-	"io"
+	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 
 	"github.com/relychan/gocompress"
 	"github.com/relychan/gohttps/httputils"
-	"github.com/relychan/goutils"
 	"github.com/relychan/goutils/httperror"
 	"github.com/relychan/goutils/httpheader"
 )
 
-// Decompress tries to decompress the request body if the Content-Encoding header is set.
-// Responds with a 415 Unsupported Media Type status if the content type is not supported.
+// Decompress decodes the request body as described by the Content-Encoding header.
+//
+// Following RFC 9110 section 8.4, every value of the header is a layer of encoding,
+// listed in the order it was applied: "gzip, zstd" and two separate headers
+// "gzip" and "zstd" both mean the body was gzipped and then compressed with zstd.
+// The layers are removed in reverse order. The number of layers is limited by
+// gocompress.DefaultMaxEncodingLayers.
+//
+// Responds with 415 Unsupported Media Type if an encoding is not supported, and
+// with 400 Bad Request if the header is invalid or the body cannot be decoded.
+// After decoding, the Content-Encoding header is removed and the request's
+// ContentLength is set to -1 (unknown), since both described the encoded body.
+//
+// Place a body size limit (see MaxBodySize) after this middleware so that the
+// limit applies to the decompressed body.
 func Decompress(next http.Handler) http.Handler {
-	fn := func(w http.ResponseWriter, r *http.Request) {
-		if r.Body == nil || r.Body == http.NoBody {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0 {
 			next.ServeHTTP(w, r)
 
 			return
 		}
 
-		requestEncodings := r.Header[httpheader.ContentEncoding]
-		// skip check for empty content body or no Content-Encoding
-		if r.ContentLength == 0 || len(requestEncodings) == 0 {
+		requestEncodings := r.Header.Values(httpheader.ContentEncoding)
+		if len(requestEncodings) == 0 {
 			next.ServeHTTP(w, r)
 
 			return
 		}
 
-		if len(requestEncodings) == 1 {
-			decompressContentEncoding(w, r, next, requestEncodings[0])
-
-			return
+		contentEncoding := requestEncodings[0]
+		if len(requestEncodings) > 1 {
+			contentEncoding = strings.Join(requestEncodings, ", ")
 		}
 
-		decompressContentEncodingSlice(w, r, next, requestEncodings)
-	}
-
-	return http.HandlerFunc(fn)
-}
-
-func decompressContentEncoding(
-	w http.ResponseWriter,
-	r *http.Request,
-	next http.Handler,
-	requestEncoding string,
-) {
-	logger := httputils.GetRequestLogger(r)
-
-	formats, err := gocompress.DefaultCompressor.ParseSupportedEncoding(requestEncoding)
-	if err != nil {
-		logger.Warn(
-			"error happened when parsing Content-Encoding",
-			slog.String("error", err.Error()),
-		)
-	}
-
-	if len(formats) == 0 {
-		respondUnsupportedContentEncoding(w, r, logger)
-
-		return
-	}
-
-	decompressedBody, err := gocompress.DefaultCompressor.DecompressFormat(
-		r.Body,
-		formats...,
-	)
-	if err != nil {
-		respondDecompressionError(w, r, err, logger)
-
-		return
-	}
-
-	r.Body = decompressedBody
-
-	next.ServeHTTP(w, r)
-}
-
-func decompressContentEncodingSlice(
-	w http.ResponseWriter,
-	r *http.Request,
-	next http.Handler,
-	requestEncodings []string,
-) {
-	logger := httputils.GetRequestLogger(r)
-
-	bodyBytes, err := io.ReadAll(r.Body)
-
-	goutils.CatchWarnErrorFunc(r.Body.Close)
-
-	if err != nil {
-		respondDecompressionError(w, r, err, logger)
-
-		return
-	}
-
-	bodyReader := bytes.NewReader(bodyBytes)
-	isEncodingSupported := false
-
-	var decompressErr error
-
-	// All encodings in the request must be allowed
-	for i, encoding := range requestEncodings {
-		formats, err := gocompress.DefaultCompressor.ParseSupportedEncoding(encoding)
+		formats, err := gocompress.Default.ParseContentEncoding(contentEncoding)
 		if err != nil {
-			logger.Warn(
-				"error happened when parsing Content-Encoding",
-				slog.String("error", err.Error()),
-			)
-		}
-
-		if len(formats) == 0 {
-			continue
-		}
-
-		isEncodingSupported = true
-
-		if i > 0 {
-			_, err := bodyReader.Seek(0, io.SeekStart)
-			if err != nil {
-				respondDecompressionError(w, r, err, logger)
-
-				return
+			if errors.Is(err, gocompress.ErrUnsupportedCompressionFormat) {
+				respondUnsupportedContentEncoding(w, r, contentEncoding)
+			} else {
+				respondDecompressionError(w, r, err)
 			}
+
+			return
 		}
 
-		decompressedBody, err := gocompress.DefaultCompressor.DecompressFormat(
-			io.NopCloser(bodyReader),
-			formats...,
-		)
-		if err != nil {
-			decompressErr = err
+		// Only identity or empty values: the body is not encoded.
+		if len(formats) == 0 {
+			next.ServeHTTP(w, r)
 
-			continue
+			return
+		}
+
+		decompressedBody, err := gocompress.Default.DecompressFormat(r.Body, formats...)
+		if err != nil {
+			respondDecompressionError(w, r, err)
+
+			return
 		}
 
 		r.Body = decompressedBody
+		r.ContentLength = -1
+		r.Header.Del(httpheader.ContentEncoding)
 
 		next.ServeHTTP(w, r)
-
-		return
-	}
-
-	if isEncodingSupported {
-		respondDecompressionError(w, r, decompressErr, logger)
-	} else {
-		respondUnsupportedContentEncoding(w, r, logger)
-	}
+	})
 }
 
 func respondUnsupportedContentEncoding(
 	w http.ResponseWriter,
 	r *http.Request,
-	logger *slog.Logger,
+	contentEncoding string,
 ) {
 	statusCode := http.StatusUnsupportedMediaType
 	body := httperror.NewHTTPError(
 		statusCode,
-		fmt.Sprintf(
-			"Content-Encoding %v is unsupported",
-			r.Header[httpheader.ContentEncoding],
-		),
+		"Content-Encoding "+contentEncoding+" is unsupported",
 	)
 
 	body.Instance = r.URL.Path
 
 	writeErr := httputils.WriteResponseJSON(w, statusCode, body)
 	if writeErr != nil {
-		logger.Error(
+		httputils.GetRequestLogger(r).Error(
 			"failed to write response",
 			slog.String("error", writeErr.Error()),
 		)
@@ -196,22 +120,15 @@ func respondDecompressionError(
 	w http.ResponseWriter,
 	r *http.Request,
 	err error,
-	logger *slog.Logger,
 ) {
-	message := "failed to decompress body"
-
-	if err != nil {
-		message = err.Error()
-	}
-
 	body := httperror.NewBadRequestError(httperror.ValidationError{
-		Detail: message,
+		Detail: err.Error(),
 	})
 	body.Instance = r.URL.Path
 
 	writeErr := httputils.WriteResponseJSON(w, body.Status, body)
 	if writeErr != nil {
-		logger.Error(
+		httputils.GetRequestLogger(r).Error(
 			"failed to write response",
 			slog.String("error", writeErr.Error()),
 		)

@@ -16,6 +16,7 @@
 package httputils
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,7 +33,9 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-// WriteResponseJSON writes response data with json encode. Returns the response size.
+// WriteResponseJSON encodes body as JSON and writes it with the status code.
+// The body is encoded before anything is written, so if encoding fails the client
+// receives a 500 Internal Server Error instead of statusCode, and the encoding error is returned.
 func WriteResponseJSON(w http.ResponseWriter, statusCode int, body any) error {
 	if body == nil {
 		w.WriteHeader(statusCode)
@@ -40,30 +43,39 @@ func WriteResponseJSON(w http.ResponseWriter, statusCode int, body any) error {
 		return nil
 	}
 
-	w.Header().Set(httpheader.ContentType, httpheader.ContentTypeJSON)
-	enc := json.NewEncoder(w)
+	var buf bytes.Buffer
+
+	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 
-	w.WriteHeader(statusCode)
+	w.Header().Set(httpheader.ContentType, httpheader.ContentTypeJSON)
 
 	err := enc.Encode(body)
 	if err != nil {
+		w.WriteHeader(http.StatusInternalServerError)
+
 		_, wErr := fmt.Fprintf(
 			w,
-			`{"title": "%s"}`,
+			`{"status":%d,"title":%q}`,
+			http.StatusInternalServerError,
 			http.StatusText(http.StatusInternalServerError),
 		)
-		if wErr != nil {
-			return errors.Join(err, wErr)
-		}
 
-		return err
+		return errors.Join(err, wErr)
 	}
 
-	return nil
+	w.WriteHeader(statusCode)
+
+	_, err = w.Write(buf.Bytes())
+
+	return err
 }
 
 // WriteResponseError responds the error to the client.
+//
+// An *httperror.HTTPError is written as is. Any other error is written as a
+// generic 500 Internal Server Error, without its message, which may contain
+// internal details. The caller is responsible for logging err.
 func WriteResponseError(w http.ResponseWriter, err error) error {
 	var httpError *httperror.HTTPError
 
@@ -80,7 +92,6 @@ func WriteResponseError(w http.ResponseWriter, err error) error {
 	httpError = new(httperror.HTTPError)
 	httpError.Status = statusCode
 	httpError.Title = http.StatusText(statusCode)
-	httpError.Detail = err.Error()
 
 	return WriteResponseJSON(w, statusCode, httpError)
 }

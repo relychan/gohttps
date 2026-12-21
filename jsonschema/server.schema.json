@@ -202,6 +202,10 @@
      "$ref": "#/$defs/Duration",
      "description": "The maximum amount of time to wait for the next request when keep-alives are enabled.\nIf zero, the value of ReadTimeout is used.\nIf negative, or if zero and ReadTimeout is zero or negative, there is no timeout."
     },
+    "shutdownTimeout": {
+     "$ref": "#/$defs/Duration",
+     "description": "The maximum amount of time to wait for in-flight requests to finish when the server shuts down.\nConnections still open after it are closed forcibly. Default is 30s.\nA negative value means waiting with no limit."
+    },
     "maxHeaderKilobytes": {
      "type": "integer",
      "description": "The maximum number of bytes the server will read parsing the request header's keys and values, including the request line.\nIt does not limit the size of the request body. If zero, DefaultMaxHeaderBytes is used."

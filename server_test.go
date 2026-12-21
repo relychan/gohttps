@@ -16,10 +16,13 @@ package gohttps
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"testing"
 	"time"
 
@@ -207,4 +210,163 @@ func TestListenAndServe(t *testing.T) {
 			t.Errorf("unexpected error: %v", err)
 		}
 	})
+}
+
+func TestListenAndServeGracefulShutdown(t *testing.T) {
+	t.Run("in-flight request finishes with a live context", func(t *testing.T) {
+		config := &ServerConfig{Port: freePort(t)}
+		router := NewRouter(config, slog.Default())
+		started := make(chan struct{})
+
+		router.Get("/slow", func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			time.Sleep(200 * time.Millisecond)
+
+			if err := r.Context().Err(); err != nil {
+				w.WriteHeader(http.StatusServiceUnavailable)
+
+				return
+			}
+
+			w.WriteHeader(http.StatusOK)
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		serveErr := make(chan error, 1)
+
+		go func() { serveErr <- ListenAndServe(ctx, router, config) }()
+
+		baseURL := "http://127.0.0.1:" + strconv.Itoa(config.Port)
+		waitHealthy(t, baseURL)
+
+		respCh := make(chan *http.Response, 1)
+
+		go func() {
+			resp, err := http.Get(baseURL + "/slow")
+			if err != nil {
+				t.Errorf("request failed: %v", err)
+				respCh <- nil
+
+				return
+			}
+
+			respCh <- resp
+		}()
+
+		<-started
+		cancel()
+
+		resp := <-respCh
+		if resp != nil {
+			resp.Body.Close()
+
+			if resp.StatusCode != http.StatusOK {
+				t.Errorf("expected status 200, got %d", resp.StatusCode)
+			}
+		}
+
+		if err := <-serveErr; err != nil {
+			t.Errorf("expected a clean shutdown, got %v", err)
+		}
+	})
+
+	t.Run("shutdown timeout closes stuck requests", func(t *testing.T) {
+		config := &ServerConfig{
+			Port:            freePort(t),
+			ShutdownTimeout: goutils.Duration(50 * time.Millisecond),
+		}
+		router := NewRouter(config, slog.Default())
+		started := make(chan struct{})
+		release := make(chan struct{})
+
+		defer close(release)
+
+		router.Get("/stuck", func(w http.ResponseWriter, r *http.Request) {
+			close(started)
+			<-release
+		})
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		serveErr := make(chan error, 1)
+
+		go func() { serveErr <- ListenAndServe(ctx, router, config) }()
+
+		baseURL := "http://127.0.0.1:" + strconv.Itoa(config.Port)
+		waitHealthy(t, baseURL)
+
+		go func() {
+			resp, err := http.Get(baseURL + "/stuck")
+			if err == nil {
+				resp.Body.Close()
+			}
+		}()
+
+		<-started
+		cancel()
+
+		select {
+		case err := <-serveErr:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Errorf("expected a deadline exceeded error, got %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("ListenAndServe did not return after the shutdown timeout")
+		}
+	})
+}
+
+func TestGetShutdownTimeout(t *testing.T) {
+	if got := (ServerConfig{}).GetShutdownTimeout(); got != defaultShutdownTimeout {
+		t.Errorf("expected default %s, got %s", defaultShutdownTimeout, got)
+	}
+
+	if got := (ServerConfig{ShutdownTimeout: goutils.Duration(time.Second)}).GetShutdownTimeout(); got != time.Second {
+		t.Errorf("expected 1s, got %s", got)
+	}
+
+	if got := (ServerConfig{ShutdownTimeout: goutils.Duration(-1)}).GetShutdownTimeout(); got != 0 {
+		t.Errorf("expected no limit, got %s", got)
+	}
+}
+
+func freePort(t *testing.T) int {
+	t.Helper()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	port := listener.Addr().(*net.TCPAddr).Port
+
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	return port
+}
+
+func waitHealthy(t *testing.T, baseURL string) {
+	t.Helper()
+
+	deadline := time.Now().Add(5 * time.Second)
+
+	for time.Now().Before(deadline) {
+		resp, err := http.Get(baseURL + "/healthz")
+		if err == nil {
+			resp.Body.Close()
+
+			if resp.StatusCode == http.StatusOK {
+				return
+			}
+		}
+
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	t.Fatal("server did not become healthy")
 }
