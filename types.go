@@ -50,9 +50,12 @@ type ServerConfig struct {
 	Port int `env:"PORT" json:"port,omitempty" yaml:"port,omitempty" jsonschema:"default=8080,minimum=1000,maximum=65535"`
 	// Level of the logger.
 	LogLevel string `env:"LOG_LEVEL" json:"logLevel,omitempty" yaml:"logLevel,omitempty" jsonschema:"enum=INFO,enum=DEBUG,enum=WARN,enum=ERROR,default=INFO"`
-	// Default level which the server uses to compress response bodies.
+	// Level which the server uses to compress response bodies: -1 for the encoder's default,
+	// or 1 (fastest) to 9 (best compression). 0 disables response compression. Default is 1.
 	CompressionLevel *int `env:"SERVER_COMPRESSION_LEVEL" json:"compressionLevel,omitempty" yaml:"compressionLevel,omitempty" jsonschema:"minimum=-1,maximum=9"`
-	// The default timeout of every request. Return a 504 Gateway Timeout error to the client.
+	// The default timeout of every request. The request context is canceled when it expires,
+	// and if the handler then returns without writing a response, the client gets a 504 Gateway Timeout.
+	// Handlers that ignore the context are not interrupted.
 	RequestTimeout goutils.Duration `env:"SERVER_REQUEST_TIMEOUT" json:"requestTimeout,omitempty" yaml:"requestTimeout,omitempty"`
 	// The maximum duration for reading the entire request, including the body.
 	// A zero or negative value means there will be no timeout.
@@ -73,6 +76,9 @@ type ServerConfig struct {
 	// Connections still open after it are closed forcibly. Default is 30s.
 	// A negative value means waiting with no limit.
 	ShutdownTimeout goutils.Duration `env:"SERVER_SHUTDOWN_TIMEOUT" json:"shutdownTimeout,omitempty" yaml:"shutdownTimeout,omitempty"`
+	// How long to keep serving after the quit signal before shutting down, while /healthz returns 503,
+	// so that load balancers stop sending new requests first. Default is 0: shut down immediately.
+	ShutdownDelay goutils.Duration `env:"SERVER_SHUTDOWN_DELAY" json:"shutdownDelay,omitempty" yaml:"shutdownDelay,omitempty"`
 	// The maximum number of bytes the server will read parsing the request header's keys and values, including the request line.
 	// It does not limit the size of the request body. If zero, DefaultMaxHeaderBytes is used.
 	MaxHeaderKilobytes int `env:"SERVER_MAX_HEADER_KILOBYTES" json:"maxHeaderKilobytes,omitempty" yaml:"maxHeaderKilobytes,omitempty"`

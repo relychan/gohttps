@@ -17,6 +17,7 @@ package httputils
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -235,17 +236,30 @@ func GetURLParamInt64(r *http.Request, param string) (int64, error) {
 	return value, nil
 }
 
+type loggerContextKey struct{}
+
+// ContextWithLogger returns a copy of ctx that carries the logger, for GetRequestLogger.
+func ContextWithLogger(ctx context.Context, logger *slog.Logger) context.Context {
+	return context.WithValue(ctx, loggerContextKey{}, logger)
+}
+
 // GetRequestLogger gets the logger from request with request_id.
+// The logger is the one stored by ContextWithLogger (gohttps.NewRouter does it), else slog.Default().
 // The request ID is the one set by chi's middleware.RequestID, else the X-Request-ID header,
 // else the trace ID. If there is none, the logger has no request_id, so that every log line
 // of one request carries the same ID or none.
 func GetRequestLogger(r *http.Request) *slog.Logger {
-	requestID := getRequestID(r)
-	if requestID == "" {
-		return slog.Default()
+	logger, ok := r.Context().Value(loggerContextKey{}).(*slog.Logger)
+	if !ok || logger == nil {
+		logger = slog.Default()
 	}
 
-	return slog.Default().With(slog.String("request_id", requestID))
+	requestID := getRequestID(r)
+	if requestID == "" {
+		return logger
+	}
+
+	return logger.With(slog.String("request_id", requestID))
 }
 
 func getRequestID(r *http.Request) string {

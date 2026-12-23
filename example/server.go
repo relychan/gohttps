@@ -41,7 +41,11 @@ func main() {
 
 	defer ts.Shutdown(context.TODO())
 
-	router := gohttps.NewRouter(serverConfig, ts.Logger)
+	router, err := gohttps.NewRouter(serverConfig, ts.Logger)
+	if err != nil {
+		log.Fatalf("invalid server config: %s", err)
+	}
+
 	router.Use(gotel.NewTracingMiddleware(ts, gotel.ResponseWriterWrapperFunc(func(w http.ResponseWriter, protoMajor int) gotel.WrapResponseWriter {
 		return middleware.NewWrapResponseWriter(w, protoMajor)
 	})))

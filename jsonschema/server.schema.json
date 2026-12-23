@@ -180,11 +180,11 @@
      "type": "integer",
      "maximum": 9,
      "minimum": -1,
-     "description": "Default level which the server uses to compress response bodies."
+     "description": "Level which the server uses to compress response bodies: -1 for the encoder's default,\nor 1 (fastest) to 9 (best compression). 0 disables response compression. Default is 1."
     },
     "requestTimeout": {
      "$ref": "#/$defs/Duration",
-     "description": "The default timeout of every request. Return a 504 Gateway Timeout error to the client."
+     "description": "The default timeout of every request. The request context is canceled when it expires,\nand if the handler then returns without writing a response, the client gets a 504 Gateway Timeout.\nHandlers that ignore the context are not interrupted."
     },
     "readTimeout": {
      "$ref": "#/$defs/Duration",
@@ -205,6 +205,10 @@
     "shutdownTimeout": {
      "$ref": "#/$defs/Duration",
      "description": "The maximum amount of time to wait for in-flight requests to finish when the server shuts down.\nConnections still open after it are closed forcibly. Default is 30s.\nA negative value means waiting with no limit."
+    },
+    "shutdownDelay": {
+     "$ref": "#/$defs/Duration",
+     "description": "How long to keep serving after the quit signal before shutting down, while /healthz returns 503,\nso that load balancers stop sending new requests first. Default is 0: shut down immediately."
     },
     "maxHeaderKilobytes": {
      "type": "integer",

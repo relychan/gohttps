@@ -59,7 +59,12 @@ func encoderDeflate(w io.Writer, level int) io.Writer {
 }
 
 func encoderZstd(w io.Writer, level int) io.Writer {
-	dw, err := zstd.NewWriter(w, zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(level)))
+	dw, err := zstd.NewWriter(
+		w,
+		zstd.WithEncoderLevel(zstd.EncoderLevelFromZstd(level)),
+		// One goroutine per response: the default starts one per CPU for every encoder.
+		zstd.WithEncoderConcurrency(1),
+	)
 	if err != nil {
 		return nil
 	}
