@@ -26,6 +26,7 @@ import (
 	"uuid"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
 	"github.com/relychan/goutils/httperror"
 	"go.opentelemetry.io/otel/trace/noop"
 )
@@ -286,5 +287,55 @@ func TestSetWriteResponseErrorAttribute(t *testing.T) {
 
 		// This should not panic
 		SetWriteResponseErrorAttribute(span, err)
+	})
+}
+
+func TestDecodeRequestBodyTooLarge(t *testing.T) {
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/test", strings.NewReader(`{"name": "`+strings.Repeat("a", 2048)+`"}`))
+	req.Body = http.MaxBytesReader(w, req.Body, 1024)
+	_, span := noop.NewTracerProvider().Tracer("test").Start(context.Background(), "test")
+
+	result, ok := DecodeRequestBody[map[string]string](w, req, span)
+	if ok || result != nil {
+		t.Fatal("expected decoding to fail")
+	}
+
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("expected status 413, got %d", w.Code)
+	}
+}
+
+func TestGetRequestID(t *testing.T) {
+	t.Run("prefers the chi request ID", func(t *testing.T) {
+		var got string
+
+		handler := middleware.RequestID(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			got = getRequestID(r)
+		}))
+
+		req := httptest.NewRequest("GET", "/test", nil)
+		req.Header.Set("X-Request-ID", "from-header")
+		handler.ServeHTTP(httptest.NewRecorder(), req)
+
+		if got != "from-header" {
+			t.Errorf("expected the ID chi took from the header, got %q", got)
+		}
+	})
+
+	t.Run("is stable within a request", func(t *testing.T) {
+		req := httptest.NewRequest("GET", "/test", nil)
+
+		if first, second := getRequestID(req), getRequestID(req); first != second {
+			t.Errorf("expected the same ID, got %q and %q", first, second)
+		}
+	})
+
+	t.Run("is empty without any ID", func(t *testing.T) {
+		req := httptest.NewRequest("GET", "/test", nil)
+
+		if got := getRequestID(req); got != "" {
+			t.Errorf("expected no ID, got %q", got)
+		}
 	})
 }

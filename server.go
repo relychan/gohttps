@@ -37,6 +37,8 @@ import (
 func NewRouter(config *ServerConfig, logger *slog.Logger) *chi.Mux {
 	router := chi.NewRouter()
 
+	// First, so that every following middleware logs with the same request ID.
+	router.Use(middleware.RequestID)
 	router.Use(middlewares.Decompress)
 
 	if config == nil {
@@ -88,6 +90,11 @@ func ListenAndServe(ctx context.Context, router *chi.Mux, config *ServerConfig) 
 		return errServerConfigRequired
 	}
 
+	err := config.Validate()
+	if err != nil {
+		return err
+	}
+
 	router.Get(pathHealthz, func(w http.ResponseWriter, _ *http.Request) {
 		_, err := w.Write([]byte("OK"))
 		if err != nil {
@@ -136,7 +143,7 @@ func ListenAndServe(ctx context.Context, router *chi.Mux, config *ServerConfig) 
 		},
 		Handler:           router,
 		ReadTimeout:       time.Duration(config.ReadTimeout),
-		ReadHeaderTimeout: time.Duration(config.ReadHeaderTimeout),
+		ReadHeaderTimeout: config.GetReadHeaderTimeout(),
 		WriteTimeout:      time.Duration(config.WriteTimeout),
 		IdleTimeout:       time.Duration(config.IdleTimeout),
 		MaxHeaderBytes:    maxHeaderBytes,

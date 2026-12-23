@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/relychan/gohttps/middlewares"
 	"github.com/relychan/goutils"
 )
 
@@ -369,4 +370,75 @@ func waitHealthy(t *testing.T, baseURL string) {
 	}
 
 	t.Fatal("server did not become healthy")
+}
+
+func TestServerConfigValidate(t *testing.T) {
+	tests := []struct {
+		name    string
+		config  ServerConfig
+		wantErr error
+	}{
+		{name: "empty config is valid", config: ServerConfig{}},
+		{name: "valid port", config: ServerConfig{Port: 8080}},
+		{name: "port below range", config: ServerConfig{Port: 80}, wantErr: errInvalidPort},
+		{name: "port above range", config: ServerConfig{Port: 70000}, wantErr: errInvalidPort},
+		{name: "cert without key", config: ServerConfig{TLSCertFile: "cert.pem"}, wantErr: errTLSCertKeyPairRequired},
+		{name: "key without cert", config: ServerConfig{TLSKeyFile: "key.pem"}, wantErr: errTLSCertKeyPairRequired},
+		{name: "cert and key", config: ServerConfig{TLSCertFile: "cert.pem", TLSKeyFile: "key.pem"}},
+		{
+			name: "invalid client IP config",
+			config: ServerConfig{ClientIP: &middlewares.ClientIPConfig{
+				Type:              middlewares.ClientIPFromXForwardedFor,
+				TrustedIPPrefixes: []string{"not-a-cidr"},
+			}},
+			wantErr: errAny,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.config.Validate()
+
+			switch {
+			case tc.wantErr == nil && err != nil:
+				t.Errorf("unexpected error: %v", err)
+			case tc.wantErr == errAny && err == nil:
+				t.Error("expected an error")
+			case tc.wantErr != nil && tc.wantErr != errAny && !errors.Is(err, tc.wantErr):
+				t.Errorf("expected %v, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
+var errAny = errors.New("any error")
+
+func TestListenAndServeValidatesConfig(t *testing.T) {
+	config := &ServerConfig{Port: 80}
+
+	err := ListenAndServe(context.Background(), NewRouter(config, slog.Default()), config)
+	if !errors.Is(err, errInvalidPort) {
+		t.Errorf("expected errInvalidPort, got %v", err)
+	}
+}
+
+func TestGetReadHeaderTimeout(t *testing.T) {
+	tests := []struct {
+		name   string
+		config ServerConfig
+		want   time.Duration
+	}{
+		{name: "default", config: ServerConfig{}, want: defaultReadHeaderTimeout},
+		{name: "explicit", config: ServerConfig{ReadHeaderTimeout: goutils.Duration(time.Second)}, want: time.Second},
+		{name: "falls back to read timeout", config: ServerConfig{ReadTimeout: goutils.Duration(time.Minute)}, want: time.Minute},
+		{name: "negative disables", config: ServerConfig{ReadHeaderTimeout: goutils.Duration(-1)}, want: 0},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.config.GetReadHeaderTimeout(); got != tc.want {
+				t.Errorf("expected %s, got %s", tc.want, got)
+			}
+		})
+	}
 }

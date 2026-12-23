@@ -16,6 +16,7 @@ package gohttps
 
 import (
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/relychan/gohttps/middlewares"
@@ -28,13 +29,19 @@ const (
 )
 
 const (
-	kilobyte               = 1024
-	defaultShutdownTimeout = 30 * time.Second
+	kilobyte                 = 1024
+	defaultShutdownTimeout   = 30 * time.Second
+	defaultReadHeaderTimeout = 10 * time.Second
+	defaultPort              = 8080
+	minPort                  = 1000
+	maxPort                  = 65535
 )
 
 var (
-	errPrometheusInvalidPort = errors.New("invalid prometheus port")
-	errServerConfigRequired  = errors.New("server config is required")
+	errPrometheusInvalidPort  = errors.New("invalid prometheus port")
+	errServerConfigRequired   = errors.New("server config is required")
+	errInvalidPort            = errors.New("invalid port")
+	errTLSCertKeyPairRequired = errors.New("tlsCertFile and tlsKeyFile must be set together")
 )
 
 // ServerConfig holds information of required environment variables.
@@ -52,7 +59,7 @@ type ServerConfig struct {
 	ReadTimeout goutils.Duration `env:"SERVER_READ_TIMEOUT" json:"readTimeout,omitempty" yaml:"readTimeout,omitempty"`
 	// The amount of time allowed to read request headers.
 	// The connection's read deadline is reset after reading the headers and the Handler can decide what is considered too slow for the body.
-	// If zero, the value of ReadTimeout is used. If negative, or if zero and ReadTimeout is zero or negative, there is no timeout.
+	// If zero, the value of ReadTimeout is used, or 10s if ReadTimeout is zero or negative. If negative, there is no timeout.
 	ReadHeaderTimeout goutils.Duration `env:"SERVER_READ_HEADER_TIMEOUT" json:"readHeaderTimeout,omitempty" yaml:"readHeaderTimeout,omitempty"`
 	// The maximum duration before timing out writes of the response. It is reset whenever a new request's header is read.
 	// Like ReadTimeout, it does not let Handlers make decisions on a per-request basis.
@@ -82,13 +89,40 @@ type ServerConfig struct {
 	ClientIP *middlewares.ClientIPConfig `json:"clientIp,omitempty" yaml:"clientIp,omitempty"`
 }
 
+// Validate checks if the configuration is valid.
+// NewRouter panics on an invalid client IP configuration: call Validate before it.
+func (sc ServerConfig) Validate() error {
+	if sc.Port != 0 && (sc.Port < minPort || sc.Port > maxPort) {
+		return fmt.Errorf(
+			"%w: %d, must be between %d and %d",
+			errInvalidPort,
+			sc.Port,
+			minPort,
+			maxPort,
+		)
+	}
+
+	if (sc.TLSCertFile == "") != (sc.TLSKeyFile == "") {
+		return errTLSCertKeyPairRequired
+	}
+
+	if sc.ClientIP != nil {
+		err := sc.ClientIP.Validate()
+		if err != nil {
+			return fmt.Errorf("invalid client IP config: %w", err)
+		}
+	}
+
+	return nil
+}
+
 // GetPort returns the port of server. Default is 8080.
 func (sc ServerConfig) GetPort() int {
-	if sc.Port >= 1000 && sc.Port <= 65535 {
+	if sc.Port >= minPort && sc.Port <= maxPort {
 		return sc.Port
 	}
 
-	return 8080
+	return defaultPort
 }
 
 // GetShutdownTimeout returns the graceful shutdown timeout. Default is 30s.
@@ -101,6 +135,23 @@ func (sc ServerConfig) GetShutdownTimeout() time.Duration {
 		return 0
 	default:
 		return defaultShutdownTimeout
+	}
+}
+
+// GetReadHeaderTimeout returns the timeout to read request headers.
+// If zero, ReadTimeout is used, or 10s if ReadTimeout is not positive, so that
+// slow clients cannot hold connections open by sending headers slowly.
+// A negative value means no timeout.
+func (sc ServerConfig) GetReadHeaderTimeout() time.Duration {
+	switch {
+	case sc.ReadHeaderTimeout > 0:
+		return time.Duration(sc.ReadHeaderTimeout)
+	case sc.ReadHeaderTimeout < 0:
+		return 0
+	case sc.ReadTimeout > 0:
+		return time.Duration(sc.ReadTimeout)
+	default:
+		return defaultReadHeaderTimeout
 	}
 }
 

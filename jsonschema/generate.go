@@ -70,7 +70,7 @@ func jsonSchemaConfiguration() error {
 		&jsonschema.Schema{
 			Description: `The amount of time allowed to read request headers.
 The connection's read deadline is reset after reading the headers and the Handler can decide what is considered too slow for the body.
-If zero, the value of ReadTimeout is used. If negative, or if zero and ReadTimeout is zero or negative, there is no timeout.`,
+If zero, the value of ReadTimeout is used, or 10s if ReadTimeout is zero or negative. If negative, there is no timeout.`,
 			Ref: "#/$defs/Duration",
 		},
 	)

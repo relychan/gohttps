@@ -16,6 +16,7 @@ package middlewares
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -31,6 +32,7 @@ var (
 	errClientIPInvalidNumTrustedProxies = errors.New(
 		"the number of trusted proxies must be larger than 0",
 	)
+	errClientIPInvalidType = errors.New("invalid client ip resolution type")
 )
 
 // ClientIPResolutionType represents the enum of IP resolution strategy types.
@@ -104,10 +106,10 @@ func (cic ClientIPConfig) Validate() error {
 		}
 
 		return nil
-	case ClientIPFromRemoteAddr:
-		fallthrough
-	default:
+	case ClientIPFromRemoteAddr, "":
 		return nil
+	default:
+		return fmt.Errorf("%w: %q", errClientIPInvalidType, cic.Type)
 	}
 }
 
@@ -141,16 +143,27 @@ func ClientIP(config *ClientIPConfig) func(next http.Handler) http.Handler {
 	}
 }
 
+// clientIPFromHeaders resolves the client IP from the first of headers present in the request.
 func clientIPFromHeaders(headers []string) func(next http.Handler) http.Handler {
-	for i := range headers {
-		headers[i] = http.CanonicalHeaderKey(headers[i])
+	// Copy, so that the caller's configuration is not modified.
+	canonicalHeaders := make([]string, len(headers))
+
+	for i, header := range headers {
+		canonicalHeaders[i] = http.CanonicalHeaderKey(header)
 	}
 
 	return func(next http.Handler) http.Handler {
+		// Build one handler per header up front instead of on every request.
+		handlers := make([]http.Handler, len(canonicalHeaders))
+
+		for i, header := range canonicalHeaders {
+			handlers[i] = middleware.ClientIPFromHeader(header)(next)
+		}
+
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			for _, header := range headers {
+			for i, header := range canonicalHeaders {
 				if _, ok := r.Header[header]; ok {
-					middleware.ClientIPFromHeader(header)(next).ServeHTTP(w, r)
+					handlers[i].ServeHTTP(w, r)
 
 					return
 				}
