@@ -26,6 +26,7 @@ import (
 	"uuid"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
 	"github.com/relychan/goutils/httperror"
 	"go.opentelemetry.io/otel/trace/noop"
 )
@@ -105,7 +106,28 @@ func TestWriteResponseError(t *testing.T) {
 		if w.Code != http.StatusInternalServerError {
 			t.Errorf("expected status 500, got %d", w.Code)
 		}
+		if strings.Contains(w.Body.String(), "something went wrong") {
+			t.Errorf("expected the error message not to be exposed, got %s", w.Body.String())
+		}
 	})
+}
+
+func TestWriteResponseJSONEncodeError(t *testing.T) {
+	w := httptest.NewRecorder()
+
+	err := WriteResponseJSON(w, http.StatusOK, map[string]any{"fn": func() {}})
+	if err == nil {
+		t.Fatal("expected an encoding error")
+	}
+
+	if w.Code != http.StatusInternalServerError {
+		t.Errorf("expected status 500, got %d", w.Code)
+	}
+
+	var result map[string]any
+	if err := json.NewDecoder(w.Body).Decode(&result); err != nil {
+		t.Fatalf("expected a valid JSON fallback body: %v", err)
+	}
 }
 
 func TestDecodeRequestBody(t *testing.T) {
@@ -265,5 +287,55 @@ func TestSetWriteResponseErrorAttribute(t *testing.T) {
 
 		// This should not panic
 		SetWriteResponseErrorAttribute(span, err)
+	})
+}
+
+func TestDecodeRequestBodyTooLarge(t *testing.T) {
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/test", strings.NewReader(`{"name": "`+strings.Repeat("a", 2048)+`"}`))
+	req.Body = http.MaxBytesReader(w, req.Body, 1024)
+	_, span := noop.NewTracerProvider().Tracer("test").Start(context.Background(), "test")
+
+	result, ok := DecodeRequestBody[map[string]string](w, req, span)
+	if ok || result != nil {
+		t.Fatal("expected decoding to fail")
+	}
+
+	if w.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("expected status 413, got %d", w.Code)
+	}
+}
+
+func TestGetRequestID(t *testing.T) {
+	t.Run("prefers the chi request ID", func(t *testing.T) {
+		var got string
+
+		handler := middleware.RequestID(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+			got = getRequestID(r)
+		}))
+
+		req := httptest.NewRequest("GET", "/test", nil)
+		req.Header.Set("X-Request-ID", "from-header")
+		handler.ServeHTTP(httptest.NewRecorder(), req)
+
+		if got != "from-header" {
+			t.Errorf("expected the ID chi took from the header, got %q", got)
+		}
+	})
+
+	t.Run("is stable within a request", func(t *testing.T) {
+		req := httptest.NewRequest("GET", "/test", nil)
+
+		if first, second := getRequestID(req), getRequestID(req); first != second {
+			t.Errorf("expected the same ID, got %q and %q", first, second)
+		}
+	})
+
+	t.Run("is empty without any ID", func(t *testing.T) {
+		req := httptest.NewRequest("GET", "/test", nil)
+
+		if got := getRequestID(req); got != "" {
+			t.Errorf("expected no ID, got %q", got)
+		}
 	})
 }

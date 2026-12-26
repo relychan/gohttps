@@ -24,24 +24,42 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/go-chi/cors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"github.com/relychan/gohttps/httputils"
 	"github.com/relychan/gohttps/middlewares"
 )
 
 // NewRouter creates a new router with default middlewares.
-func NewRouter(config *ServerConfig, logger *slog.Logger) *chi.Mux {
+// A nil config uses the default configuration and a nil logger uses slog.Default().
+// Returns an error if the configuration is invalid, see ServerConfig.Validate.
+//
+// The logger is stored in each request's context: read it with httputils.GetRequestLogger.
+func NewRouter(config *ServerConfig, logger *slog.Logger) (*chi.Mux, error) {
+	if config == nil {
+		config = &ServerConfig{}
+	}
+
+	if logger == nil {
+		logger = slog.Default()
+	}
+
+	err := config.Validate()
+	if err != nil {
+		return nil, err
+	}
+
 	router := chi.NewRouter()
 
+	// First, so that every following middleware logs with the same request ID.
+	router.Use(middleware.RequestID)
+	router.Use(requestLogger(logger))
 	router.Use(middlewares.Decompress)
-
-	if config == nil {
-		return router
-	}
 
 	if config.ClientIP != nil {
 		router.Use(middlewares.ClientIP(config.ClientIP))
@@ -75,11 +93,20 @@ func NewRouter(config *ServerConfig, logger *slog.Logger) *chi.Mux {
 			AllowCredentials:   config.CORS.AllowCredentials,
 			MaxAge:             config.CORS.MaxAge,
 			OptionsPassthrough: config.CORS.OptionsPassthrough,
-			Debug:              logger.Enabled(context.TODO(), slog.LevelDebug),
+			Debug:              logger.Enabled(context.Background(), slog.LevelDebug),
 		}))
 	}
 
-	return router
+	return router, nil
+}
+
+// requestLogger stores the logger in the request context for httputils.GetRequestLogger.
+func requestLogger(logger *slog.Logger) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			next.ServeHTTP(w, r.WithContext(httputils.ContextWithLogger(r.Context(), logger)))
+		})
+	}
 }
 
 // ListenAndServe listens and serves the HTTP server.
@@ -88,14 +115,17 @@ func ListenAndServe(ctx context.Context, router *chi.Mux, config *ServerConfig) 
 		return errServerConfigRequired
 	}
 
-	router.Get(pathHealthz, func(w http.ResponseWriter, _ *http.Request) {
-		_, err := w.Write([]byte("OK"))
-		if err != nil {
-			slog.Error("failed to write response: " + err.Error())
-		}
-	})
+	err := config.Validate()
+	if err != nil {
+		return err
+	}
 
-	serverErr := make(chan error, 1)
+	var shuttingDown atomic.Bool
+
+	router.Get(pathHealthz, healthzHandler(&shuttingDown))
+
+	// One slot per server goroutine, so that neither blocks forever on send.
+	serverErr := make(chan error, 2)
 
 	// setup prometheus handler if enabled
 	promServer, err := CreatePrometheusServer(router, config.GetPort())
@@ -103,10 +133,12 @@ func ListenAndServe(ctx context.Context, router *chi.Mux, config *ServerConfig) 
 		return err
 	}
 
+	shutdownTimeout := config.GetShutdownTimeout()
+
 	if promServer != nil {
 		defer func() { //nolint:contextcheck
-			err := promServer.Shutdown(context.Background())
-			if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			err := shutdownServer(promServer, shutdownTimeout)
+			if err != nil {
 				slog.Warn("failed to shutdown prometheus server: " + err.Error())
 			}
 		}()
@@ -119,24 +151,7 @@ func ListenAndServe(ctx context.Context, router *chi.Mux, config *ServerConfig) 
 		}()
 	}
 
-	maxHeaderBytes := http.DefaultMaxHeaderBytes
-
-	if config.MaxHeaderKilobytes > 0 {
-		maxHeaderBytes = config.MaxHeaderKilobytes * kilobyte
-	}
-
-	server := http.Server{
-		Addr: ":" + strconv.Itoa(config.GetPort()),
-		BaseContext: func(_ net.Listener) context.Context {
-			return ctx
-		},
-		Handler:           router,
-		ReadTimeout:       time.Duration(config.ReadTimeout),
-		ReadHeaderTimeout: time.Duration(config.ReadHeaderTimeout),
-		WriteTimeout:      time.Duration(config.WriteTimeout),
-		IdleTimeout:       time.Duration(config.IdleTimeout),
-		MaxHeaderBytes:    maxHeaderBytes,
-	}
+	server := newHTTPServer(ctx, router, config)
 
 	go func() {
 		var err error
@@ -157,14 +172,89 @@ func ListenAndServe(ctx context.Context, router *chi.Mux, config *ServerConfig) 
 	// Wait for interruption.
 	select {
 	case err := <-serverErr:
-		// Error when starting HTTP server.
-		return err
+		// One of the servers failed: stop the other one too.
+		return errors.Join(err, shutdownServer(server, shutdownTimeout)) //nolint:contextcheck
 	case <-ctx.Done():
-		// Wait for first CTRL+C.
 		slog.Info("received the quit signal, exiting...")
+
+		// Fail health checks while still serving, so that load balancers stop
+		// sending new requests before the listener closes.
+		shuttingDown.Store(true)
+
+		if delay := time.Duration(config.ShutdownDelay); delay > 0 {
+			slog.Info("waiting " + delay.String() + " before shutting down")
+			time.Sleep(delay)
+		}
+
 		// When Shutdown is called, ListenAndServe immediately returns ErrServerClosed.
-		return server.Shutdown(context.Background()) //nolint:contextcheck
+		return shutdownServer(server, shutdownTimeout) //nolint:contextcheck
 	}
+}
+
+// healthzHandler responds OK, or 503 Service Unavailable once the server is shutting down.
+func healthzHandler(shuttingDown *atomic.Bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		statusCode, body := http.StatusOK, "OK"
+
+		if shuttingDown.Load() {
+			statusCode, body = http.StatusServiceUnavailable, "Shutting down"
+		}
+
+		w.WriteHeader(statusCode)
+
+		_, err := w.Write([]byte(body))
+		if err != nil {
+			httputils.GetRequestLogger(r).Error("failed to write response: " + err.Error())
+		}
+	}
+}
+
+// newHTTPServer creates the HTTP server from the config.
+func newHTTPServer(ctx context.Context, router http.Handler, config *ServerConfig) *http.Server {
+	maxHeaderBytes := http.DefaultMaxHeaderBytes
+
+	if config.MaxHeaderKilobytes > 0 {
+		maxHeaderBytes = config.MaxHeaderKilobytes * kilobyte
+	}
+
+	return &http.Server{
+		Addr: ":" + strconv.Itoa(config.GetPort()),
+		// Request contexts keep ctx's values but not its cancellation: ctx is canceled
+		// when shutdown starts, and in-flight requests must be allowed to finish.
+		BaseContext: func(_ net.Listener) context.Context {
+			return context.WithoutCancel(ctx)
+		},
+		Handler:           router,
+		ReadTimeout:       time.Duration(config.ReadTimeout),
+		ReadHeaderTimeout: config.GetReadHeaderTimeout(),
+		WriteTimeout:      time.Duration(config.WriteTimeout),
+		IdleTimeout:       time.Duration(config.IdleTimeout),
+		MaxHeaderBytes:    maxHeaderBytes,
+	}
+}
+
+// shutdownServer gracefully shuts down the server, waiting at most timeout for
+// in-flight requests to finish, then closes the remaining connections.
+// A timeout of zero or less means no limit.
+func shutdownServer(server *http.Server, timeout time.Duration) error {
+	ctx := context.Background()
+
+	if timeout > 0 {
+		var cancel context.CancelFunc
+
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+
+	err := server.Shutdown(ctx)
+	if err == nil || errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+
+	return errors.Join(
+		fmt.Errorf("graceful shutdown did not complete: %w", err),
+		server.Close(),
+	)
 }
 
 // CreatePrometheusServer creates a Prometheus HTTP server from config.

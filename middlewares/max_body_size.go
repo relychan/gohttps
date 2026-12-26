@@ -15,12 +15,10 @@
 package middlewares
 
 import (
-	"fmt"
 	"log/slog"
 	"net/http"
 
 	"github.com/relychan/gohttps/httputils"
-	"github.com/relychan/goutils/httperror"
 )
 
 // MaxBodySize creates a middleware with the max body size validation.
@@ -30,9 +28,7 @@ func MaxBodySize(maxBodySizeKilobytes int) func(http.Handler) http.Handler {
 			return next
 		}
 
-		maxBodySize := int64(maxBodySizeKilobytes * 1024)
-
-		errorMessage := fmt.Sprintf("Request body size exceeded %d KB", maxBodySizeKilobytes)
+		maxBodySize := int64(maxBodySizeKilobytes) * 1024
 
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Body == nil || r.Body == http.NoBody {
@@ -42,17 +38,10 @@ func MaxBodySize(maxBodySizeKilobytes int) func(http.Handler) http.Handler {
 			}
 
 			if r.ContentLength > maxBodySize {
-				statusCode := http.StatusRequestEntityTooLarge
-				body := httperror.HTTPError{
-					Type:     "about:blank",
-					Title:    http.StatusText(statusCode),
-					Detail:   errorMessage,
-					Status:   statusCode,
-					Code:     "413-01",
-					Instance: r.URL.Path,
-				}
+				body := httputils.NewRequestEntityTooLargeError(maxBodySize)
+				body.Instance = r.URL.Path
 
-				err := httputils.WriteResponseJSON(w, statusCode, body)
+				err := httputils.WriteResponseJSON(w, body.Status, body)
 				if err != nil {
 					httputils.GetRequestLogger(r).Error(
 						"failed to write response",

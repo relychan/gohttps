@@ -58,7 +58,7 @@ func jsonSchemaConfiguration() error {
 	}
 
 	reflectSchema.Definitions["ServerConfig"].Properties.Set("requestTimeout", &jsonschema.Schema{
-		Description: "The default timeout of every request. Return a 504 Gateway Timeout error to the client.",
+		Description: "The default timeout of every request. The request context is canceled when it expires,\nand if the handler then returns without writing a response, the client gets a 504 Gateway Timeout.\nHandlers that ignore the context are not interrupted.",
 		Ref:         "#/$defs/Duration",
 	})
 	reflectSchema.Definitions["ServerConfig"].Properties.Set("readTimeout", &jsonschema.Schema{
@@ -70,7 +70,7 @@ func jsonSchemaConfiguration() error {
 		&jsonschema.Schema{
 			Description: `The amount of time allowed to read request headers.
 The connection's read deadline is reset after reading the headers and the Handler can decide what is considered too slow for the body.
-If zero, the value of ReadTimeout is used. If negative, or if zero and ReadTimeout is zero or negative, there is no timeout.`,
+If zero, the value of ReadTimeout is used, or 10s if ReadTimeout is zero or negative. If negative, there is no timeout.`,
 			Ref: "#/$defs/Duration",
 		},
 	)
@@ -80,6 +80,15 @@ If zero, the value of ReadTimeout is used. If negative, or if zero and ReadTimeo
 	})
 	reflectSchema.Definitions["ServerConfig"].Properties.Set("idleTimeout", &jsonschema.Schema{
 		Description: "The maximum amount of time to wait for the next request when keep-alives are enabled.\nIf zero, the value of ReadTimeout is used.\nIf negative, or if zero and ReadTimeout is zero or negative, there is no timeout.",
+		Ref:         "#/$defs/Duration",
+	})
+	reflectSchema.Definitions["ServerConfig"].Properties.Set("shutdownTimeout", &jsonschema.Schema{
+		Description: "The maximum amount of time to wait for in-flight requests to finish when the server shuts down.\nConnections still open after it are closed forcibly. Default is 30s.\nA negative value means waiting with no limit.",
+		Ref:         "#/$defs/Duration",
+	})
+
+	reflectSchema.Definitions["ServerConfig"].Properties.Set("shutdownDelay", &jsonschema.Schema{
+		Description: "How long to keep serving after the quit signal before shutting down, while /healthz returns 503,\nso that load balancers stop sending new requests first. Default is 0: shut down immediately.",
 		Ref:         "#/$defs/Duration",
 	})
 

@@ -5,6 +5,14 @@ permissions:
 
 on:
   push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# Cancel superseded runs of the same branch or pull request.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 jobs:
   lint:
@@ -12,8 +20,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v5
-      - uses: actions/setup-go@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: ./go.mod
       - name: Format
@@ -21,8 +29,45 @@ jobs:
       - name: Vet
         run: go vet ./...
       - name: Lint
-        uses: golangci/golangci-lint-action@v8
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
         with:
           version: latest
       - name: Test
-        run: go test -v ./...
+        run: go test -v -race -timeout 3m -coverpkg=./... -coverprofile=coverage.out ./...
+
+  modules:
+    name: Modules, example and schema
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ./go.mod
+      - name: Check go.mod files are tidy
+        run: |
+          for dir in . example jsonschema; do
+            echo "::group::$dir"
+            (cd "$dir" && go mod tidy -diff)
+            echo "::endgroup::"
+          done
+      - name: Build example
+        working-directory: example
+        run: go vet ./... && go build -o /dev/null ./...
+      - name: Check JSON schema is up to date
+        run: |
+          bash jsonschema/build.sh
+          git diff --exit-code jsonschema/server.schema.json \
+            || (echo "::error::jsonschema/server.schema.json is outdated: run jsonschema/build.sh and commit the result" && exit 1)
+
+  vulncheck:
+    name: Vulnerability check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ./go.mod
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

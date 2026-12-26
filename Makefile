@@ -16,6 +16,15 @@ lint:
 lint-fix:
 	golangci-lint run --fix
 
+.PHONY: vulncheck
+vulncheck:
+	go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
+# Regenerate jsonschema/server.schema.json after changing ServerConfig
+.PHONY: schema
+schema:
+	bash jsonschema/build.sh
+
 .PHONY: go-tidy
 go-tidy:
 	go mod tidy

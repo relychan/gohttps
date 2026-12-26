@@ -15,6 +15,7 @@
 package middlewares
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -48,6 +49,11 @@ func TestClientIPConfig_Validate(t *testing.T) {
 			name:    "empty type defaults to valid",
 			config:  ClientIPConfig{},
 			wantErr: nil,
+		},
+		{
+			name:    "unknown type is invalid",
+			config:  ClientIPConfig{Type: "xff"},
+			wantErr: errClientIPInvalidType,
 		},
 		{
 			name:    "header valid with one header",
@@ -103,7 +109,7 @@ func TestClientIPConfig_Validate(t *testing.T) {
 				return
 			}
 
-			if err != tc.wantErr {
+			if !errors.Is(err, tc.wantErr) {
 				t.Errorf("Validate() = %v, want %v", err, tc.wantErr)
 			}
 		})
@@ -377,4 +383,14 @@ func TestClientIP_XForwardedForTrustedProxies(t *testing.T) {
 			t.Errorf("expected empty client IP, got %q", got)
 		}
 	})
+}
+
+func TestClientIP_MultipleHeaders_DoesNotModifyConfig(t *testing.T) {
+	headers := []string{"cf-connecting-ip", "x-real-ip"}
+
+	ClientIP(&ClientIPConfig{Type: ClientIPFromHeader, Headers: headers})
+
+	if headers[0] != "cf-connecting-ip" || headers[1] != "x-real-ip" {
+		t.Errorf("expected headers to be unchanged, got %v", headers)
+	}
 }

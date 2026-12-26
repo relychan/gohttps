@@ -16,6 +16,7 @@ package middlewares
 
 import (
 	"bytes"
+	"compress/flate"
 	"compress/gzip"
 	"io"
 	"net/http"
@@ -143,26 +144,29 @@ func TestDecompress(t *testing.T) {
 		}
 	})
 
-	t.Run("multiple encodings with first supported", func(t *testing.T) {
-		// Create gzip compressed body
-		var buf bytes.Buffer
-		gw := gzip.NewWriter(&buf)
-		gw.Write([]byte("Hello, Multiple Encodings!"))
-		gw.Close()
+	t.Run("stacked encodings in one header are removed in reverse order", func(t *testing.T) {
+		const want = "Hello, Stacked Encodings!"
 
-		handler := Decompress(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
-				t.Fatalf("failed to read body: %v", err)
-			}
-			if string(body) != "Hello, Multiple Encodings!" {
-				t.Errorf("expected 'Hello, Multiple Encodings!', got '%s'", string(body))
-			}
-			w.WriteHeader(http.StatusOK)
-		}))
+		handler := Decompress(expectBody(t, want))
 
-		req := httptest.NewRequest("POST", "/test", &buf)
-		// Add multiple Content-Encoding headers
+		// gzip first, then deflate: "Content-Encoding: gzip, deflate".
+		req := httptest.NewRequest("POST", "/test", bytes.NewReader(deflateBytes(t, gzipBytes(t, []byte(want)))))
+		req.Header.Set("Content-Encoding", "gzip, deflate")
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Errorf("expected status 200, got %d: %s", w.Code, w.Body.String())
+		}
+	})
+
+	t.Run("stacked encodings in multiple headers are removed in reverse order", func(t *testing.T) {
+		const want = "Hello, Multiple Headers!"
+
+		handler := Decompress(expectBody(t, want))
+
+		req := httptest.NewRequest("POST", "/test", bytes.NewReader(deflateBytes(t, gzipBytes(t, []byte(want)))))
 		req.Header.Add("Content-Encoding", "gzip")
 		req.Header.Add("Content-Encoding", "deflate")
 		w := httptest.NewRecorder()
@@ -170,50 +174,41 @@ func TestDecompress(t *testing.T) {
 		handler.ServeHTTP(w, req)
 
 		if w.Code != http.StatusOK {
-			t.Errorf("expected status 200, got %d", w.Code)
+			t.Errorf("expected status 200, got %d: %s", w.Code, w.Body.String())
 		}
 	})
 
-	t.Run("multiple encodings with second supported", func(t *testing.T) {
-		// Create gzip compressed body
-		var buf bytes.Buffer
-		gw := gzip.NewWriter(&buf)
-		gw.Write([]byte("Hello, Second Encoding!"))
-		gw.Close()
-
+	t.Run("body encoded once but declared twice returns 400", func(t *testing.T) {
 		handler := Decompress(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
-				t.Fatalf("failed to read body: %v", err)
+			// The handler may run if the outer decoder is lazy: reading must then fail.
+			_, err := io.ReadAll(r.Body)
+			if err == nil {
+				t.Error("expected a decoding error")
 			}
-			if string(body) != "Hello, Second Encoding!" {
-				t.Errorf("expected 'Hello, Second Encoding!', got '%s'", string(body))
-			}
-			w.WriteHeader(http.StatusOK)
+
+			w.WriteHeader(http.StatusBadRequest)
 		}))
 
-		req := httptest.NewRequest("POST", "/test", &buf)
-		// Add multiple Content-Encoding headers with unsupported first
-		req.Header.Add("Content-Encoding", "unsupported")
+		req := httptest.NewRequest("POST", "/test", bytes.NewReader(gzipBytes(t, []byte("only gzipped"))))
 		req.Header.Add("Content-Encoding", "gzip")
+		req.Header.Add("Content-Encoding", "deflate")
 		w := httptest.NewRecorder()
 
 		handler.ServeHTTP(w, req)
 
-		if w.Code != http.StatusOK {
-			t.Errorf("expected status 200, got %d", w.Code)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("expected status 400, got %d", w.Code)
 		}
 	})
 
-	t.Run("multiple encodings all unsupported", func(t *testing.T) {
+	t.Run("any unsupported encoding returns 415", func(t *testing.T) {
 		handler := Decompress(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(http.StatusOK)
+			t.Error("handler must not be called")
 		}))
 
-		req := httptest.NewRequest("POST", "/test", bytes.NewReader([]byte("Hello, World!")))
+		req := httptest.NewRequest("POST", "/test", bytes.NewReader(gzipBytes(t, []byte("Hello"))))
 		req.Header.Add("Content-Encoding", "unsupported1")
-		req.Header.Add("Content-Encoding", "unsupported2")
-		req.ContentLength = 13
+		req.Header.Add("Content-Encoding", "gzip")
 		w := httptest.NewRecorder()
 
 		handler.ServeHTTP(w, req)
@@ -223,53 +218,27 @@ func TestDecompress(t *testing.T) {
 		}
 	})
 
-	t.Run("multiple encodings with invalid gzip data tries next encoding", func(t *testing.T) {
-		// When multiple encodings are present and data is invalid for all,
-		// the middleware tries each one. If all fail, it returns an error.
-		// However, if the data happens to be valid for one encoding, it succeeds.
+	t.Run("too many encoding layers returns 400", func(t *testing.T) {
 		handler := Decompress(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// If we get here, one of the decompressors succeeded
-			w.WriteHeader(http.StatusOK)
+			t.Error("handler must not be called")
 		}))
 
-		req := httptest.NewRequest("POST", "/test", bytes.NewReader([]byte("not compressed data")))
-		req.Header.Add("Content-Encoding", "gzip")
-		req.Header.Add("Content-Encoding", "deflate")
-		req.ContentLength = 19
+		req := httptest.NewRequest("POST", "/test", bytes.NewReader([]byte("data")))
+		req.Header.Set("Content-Encoding", "gzip, gzip, gzip, gzip, gzip, gzip")
 		w := httptest.NewRecorder()
 
 		handler.ServeHTTP(w, req)
 
-		// The middleware tries each encoding; the result depends on whether
-		// any decompressor accepts the data
-		if w.Code != http.StatusOK && w.Code != http.StatusBadRequest {
-			t.Errorf("expected status 200 or 400, got %d", w.Code)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("expected status 400, got %d", w.Code)
 		}
 	})
 
-	t.Run("multiple encodings with mixed supported and unsupported", func(t *testing.T) {
-		// Create gzip compressed body
-		var buf bytes.Buffer
-		gw := gzip.NewWriter(&buf)
-		gw.Write([]byte("Hello, Mixed Encodings!"))
-		gw.Close()
+	t.Run("identity encoding passes the body through", func(t *testing.T) {
+		handler := Decompress(expectBody(t, "plain"))
 
-		handler := Decompress(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
-				t.Fatalf("failed to read body: %v", err)
-			}
-			if string(body) != "Hello, Mixed Encodings!" {
-				t.Errorf("expected 'Hello, Mixed Encodings!', got '%s'", string(body))
-			}
-			w.WriteHeader(http.StatusOK)
-		}))
-
-		req := httptest.NewRequest("POST", "/test", &buf)
-		// Mix of unsupported and supported encodings
-		req.Header.Add("Content-Encoding", "unsupported1")
-		req.Header.Add("Content-Encoding", "gzip")
-		req.Header.Add("Content-Encoding", "unsupported2")
+		req := httptest.NewRequest("POST", "/test", bytes.NewReader([]byte("plain")))
+		req.Header.Set("Content-Encoding", "identity")
 		w := httptest.NewRecorder()
 
 		handler.ServeHTTP(w, req)
@@ -278,4 +247,84 @@ func TestDecompress(t *testing.T) {
 			t.Errorf("expected status 200, got %d", w.Code)
 		}
 	})
+
+	t.Run("decoded request has no Content-Encoding and unknown length", func(t *testing.T) {
+		handler := Decompress(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if got := r.Header.Get("Content-Encoding"); got != "" {
+				t.Errorf("expected no Content-Encoding, got %q", got)
+			}
+
+			if r.ContentLength != -1 {
+				t.Errorf("expected ContentLength -1, got %d", r.ContentLength)
+			}
+
+			w.WriteHeader(http.StatusOK)
+		}))
+
+		req := httptest.NewRequest("POST", "/test", bytes.NewReader(gzipBytes(t, []byte("Hello"))))
+		req.Header.Set("Content-Encoding", "gzip")
+		w := httptest.NewRecorder()
+
+		handler.ServeHTTP(w, req)
+
+		if w.Code != http.StatusOK {
+			t.Errorf("expected status 200, got %d", w.Code)
+		}
+	})
+}
+
+func expectBody(t *testing.T, want string) http.Handler {
+	t.Helper()
+
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Fatalf("failed to read body: %v", err)
+		}
+
+		if string(body) != want {
+			t.Errorf("expected %q, got %q", want, string(body))
+		}
+
+		w.WriteHeader(http.StatusOK)
+	})
+}
+
+func gzipBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+
+	var buf bytes.Buffer
+
+	gw := gzip.NewWriter(&buf)
+
+	if _, err := gw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := gw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	return buf.Bytes()
+}
+
+func deflateBytes(t *testing.T, data []byte) []byte {
+	t.Helper()
+
+	var buf bytes.Buffer
+
+	fw, err := flate.NewWriter(&buf, flate.DefaultCompression)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := fw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := fw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	return buf.Bytes()
 }
